@@ -69,24 +69,39 @@ struct InputMethodRoutingTests {
 
     @Test func onlyTheDisplayOwnerCanResumeAndroidByTyping() async throws {
         let app = FakeBridgeAgent.app("dev.editor", label: "Editor")
-        let harness = try Harness(apps: [app], wrap: { base in ClipboardInputEngine(base: base) { _ in } })
+        let deliveries = Mutex(0)
+        let harness = try Harness(apps: [app], wrap: { base in
+            ClipboardInputEngine(base: base) { _ in deliveries.withLock { $0 += 1 } }
+        })
         defer { harness.cleanUp() }
         await harness.core.start()
         let (shim, _) = await harness.connect(.shim(package: app.package))
         let (other, _) = await harness.connect(.shim(package: "dev.other"))
         let request = OpenDisplayRequest(package: app.package, width: 800, height: 1000, dpi: 320)
         let display = try await harness.core.openDisplay(request, client: shim)
+        // Startup applies the frame-rate cap after syncing apps. Its control request
+        // would wake Android independently of either window's input.
+        try #require(await eventually {
+            let caps = await harness.agent.requests { if case .setRefreshRate(let rate) = $0 { rate.fps } else { nil } }
+            return !caps.isEmpty
+        })
+
         let edit = AvoInputEdit(session: "editor", sequence: 1, action: .commit, text: "汉")
         try await harness.core.pauseFromMenuBar()
         await harness.core.editText(edit, display: display, client: other)
         #expect(await harness.core.status().state == .suspended)
+        #expect(deliveries.withLock { $0 } == 0)
         await harness.core.editText(edit, display: display, client: shim)
         #expect(await harness.core.status().state == .running)
+        #expect(deliveries.withLock { $0 } == 1)
+
         try await harness.core.pauseFromMenuBar()
         await harness.core.sendKeyShortcut(4, metaState: 0, display: display, client: other)
         #expect(await harness.core.status().state == .suspended)
+        #expect(deliveries.withLock { $0 } == 1)
         await harness.core.sendKeyShortcut(4, metaState: 0, display: display, client: shim)
         #expect(await harness.core.status().state == .running)
+        #expect(deliveries.withLock { $0 } == 2)
     }
 }
 
