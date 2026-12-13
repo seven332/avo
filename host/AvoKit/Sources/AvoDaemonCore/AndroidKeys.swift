@@ -13,17 +13,23 @@ enum AndroidKeys {
     /// KeyEvent.KEYCODE_BACK.
     static let back: UInt32 = 4
 
+    static func isPaste(keyCode: UInt32?, metaState: UInt32?) -> Bool {
+        keyCode == v && (metaState ?? 0) & metaCtrlOn != 0
+    }
+
+    private static let modifierPairs: [(mask: UInt32, leftFlag: UInt32, rightFlag: UInt32, left: (UInt32, UInt16), right: (UInt32, UInt16))] = [
+        (0x1000, 0x2000, 0x4000, (113, 29), (114, 97)),
+        (0x01, 0x40, 0x80, (59, 42), (60, 54)),
+        (0x02, 0x10, 0x20, (57, 56), (58, 100)),
+        (0x10000, 0x20000, 0x40000, (117, 125), (118, 126)),
+    ]
+    static let modifierScans = modifierPairs.flatMap { [$0.left.1, $0.right.1] }
+
     /// The modifier keys a META_* state holds: Android key code
     /// (KEYCODE_CTRL_LEFT …) and evdev code (KEY_LEFTCTRL …).
     static func modifiers(in metaState: UInt32) -> [(android: UInt32, linux: UInt16)] {
-        let pairs: [(mask: UInt32, leftFlag: UInt32, rightFlag: UInt32, left: (UInt32, UInt16), right: (UInt32, UInt16))] = [
-            (0x1000, 0x2000, 0x4000, (113, 29), (114, 97)),
-            (0x01, 0x40, 0x80, (59, 42), (60, 54)),
-            (0x02, 0x10, 0x20, (57, 56), (58, 100)),
-            (0x10000, 0x20000, 0x40000, (117, 125), (118, 126)),
-        ]
         var result: [(UInt32, UInt16)] = []
-        for pair in pairs where metaState & (pair.mask | pair.leftFlag | pair.rightFlag) != 0 {
+        for pair in modifierPairs where metaState & (pair.mask | pair.leftFlag | pair.rightFlag) != 0 {
             if metaState & pair.rightFlag == 0 || metaState & pair.leftFlag != 0 { result.append(pair.left) }
             if metaState & pair.rightFlag != 0 { result.append(pair.right) }
         }
