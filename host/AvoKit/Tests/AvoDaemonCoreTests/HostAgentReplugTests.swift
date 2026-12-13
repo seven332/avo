@@ -293,6 +293,38 @@ private final class ModelEngineSocket: @unchecked Sendable {
         await session.agent.shutdown()
     }
 
+    @Test func anUnfocusedWindowReceivesItsKeyAndCommittedMacText() async throws {
+        let android = AndroidDisplays()
+        let session = try await start(android)
+        #expect(try await session.request(Self.launch(1, 1280, 720), id: 1)?.status == .ok)
+        #expect(try await session.request(Self.launch(2, 720, 1280), id: 2)?.status == .ok)
+        let (clientFD, agentFD) = try UnixSocket.pair()
+        let channel = InputChannel(stream: FileDescriptorStream(fileDescriptor: clientFD))
+        let serving = Task { await session.agent.serveInput(FileDescriptorStream(fileDescriptor: agentFD)) }
+        try await channel.start()
+        func forward(_ record: InputRecord) async throws {
+            try await channel.forward(Data(InputWire.encode(record)), allowedDisplays: [1], waitForKeyboard: true)
+        }
+        // The focus helper has not confirmed display 1. The up must not produce a second tap.
+        for action: KeyAction in [.down, .up] {
+            let key = KeyEvent(displayID: 1, action: action, keyCode: 21, scanCode: 105)
+            try await forward(.key(key))
+        }
+        try await forward(.text(displayID: 1, "a"))
+        let candidate = "你好👩🏽‍💻"
+        try await forward(.text(displayID: 1, candidate))
+        // A newly attached editor can receive the next edit as soon as forward returns.
+        let commands = android.commands.withLock { $0 }
+        #expect(commands.filter { $0 == "input -d 101 keyevent 21" }.count == 1)
+        #expect(commands.contains("input -d 101 text 'a'"))
+        #expect(commands.contains { $0.hasSuffix(" set " + Data(candidate.utf8).base64EncodedString()) })
+        #expect(commands.filter { $0 == "input -d 101 keycombination 113 50" }.count == 1)
+        #expect(!android.engineLog.withLock { $0.contains("key 105 1") })
+        await channel.close()
+        await serving.value
+        await session.agent.shutdown()
+    }
+
     /// A rotation re-plugs only once SurfaceFlinger dropped the old display,
     /// and a burst of them (a portrait activity over a landscape game, the
     /// window turned back and forth) goes one re-plug at a time to the newest.
@@ -313,7 +345,7 @@ private final class ModelEngineSocket: @unchecked Sendable {
         #expect(log.last == "display 1 1600 720 60")
         let commands = android.commands.withLock { $0 }
         let policies = commands.filter { $0 == MacState.displayIMECommand(101) }
-        #expect(policies.count == log.filter { !$0.hasSuffix(" off") }.count)
+        #expect(policies.count == 1)
         let firstPolicy = try #require(commands.firstIndex(of: MacState.displayIMECommand(101)))
         let firstActivity = try #require(commands.firstIndex { $0.hasPrefix("am start") })
         #expect(firstPolicy < firstActivity)

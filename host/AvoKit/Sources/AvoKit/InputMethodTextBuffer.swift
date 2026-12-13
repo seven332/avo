@@ -21,7 +21,7 @@ public struct AvoInputEditorState: Codable, Equatable, Sendable {
     public var markSequence: Int?
     public var cursorAnchor: CursorAnchor?
 
-    /// The host is resolving the display for this session. Editor contents arrive after attachment.
+    /// Older daemons announced an attachment in progress before providing a usable editor.
     public var awaitingAttachment: Bool?
 
     public static func attaching(session: String) -> Self {

@@ -233,7 +233,15 @@ with connection() as keyboard:
                 wait_file("reading")
                 keyboard.sequence += 1
                 keyboard.send(action="commit", sequence=keyboard.sequence, text="字", afterMark=mark)
-                shell(f"run-as {package} sh -c 'echo go > files/resume'")
+                try:
+                    keyboard.send(action="probe", sequence=keyboard.sequence)
+                    response = keyboard.read()
+                    while response.get("kind") != "busy":
+                        assert response.get("ack", 0) < keyboard.sequence, response
+                        response = keyboard.read()
+                    assert response["session"] == keyboard.session and response["sequence"] == keyboard.sequence
+                finally:
+                    shell(f"run-as {package} sh -c 'echo go > files/resume'")
                 keyboard.context(keyboard.read())
             else:
                 current = keyboard.context(keyboard.read())

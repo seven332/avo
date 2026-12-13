@@ -93,14 +93,18 @@ check("x", macKey: 7, androidKey: 52, action: #selector(DisplayView.cut(_:)),
 func checkCommandLayouts() {
     var edits: [AvoInputEdit] = []
     var raw: [KeyEvent] = []
+    var text: [String] = []
     var shortcuts: [(UInt32, UInt32)] = []
     view.sendEdit = { edits.append($0) }
-    view.send = { if case let .key(event) = $0 { raw.append(event) } }
+    view.send = {
+        if case let .key(event) = $0 { raw.append(event) }
+        if case let .text(_, value) = $0 { text.append(value) }
+    }
     view.sendKeyShortcut = { shortcuts.append(($0, $1)) }
     defer { view.sendKeyShortcut = nil }
-    for physical in [false, true] {
-        view.inputEditorChanged(physical ? nil : AvoInputEditorState(session: "layouts", ack: 0, start: 0, end: 0,
-                                                                     markStart: -1, markEnd: -1))
+    for attached in [true, false] {
+        view.inputEditorChanged(attached ? AvoInputEditorState(session: "layouts", ack: 0, start: 0, end: 0,
+                                                               markStart: -1, markEnd: -1) : nil)
         func check(_ position: UInt16, _ text: String, basic: String, flags: NSEvent.ModifierFlags = .command,
                    expected: UInt32?) {
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
@@ -110,10 +114,13 @@ func checkCommandLayouts() {
             raw.removeAll()
             shortcuts.removeAll()
             let claimed = view.performKeyEquivalent(with: event)
-            precondition(raw.isEmpty && claimed == (expected != nil))
+            precondition(claimed == (expected != nil))
             guard let expected else { precondition(edits.isEmpty && shortcuts.isEmpty); return }
             let meta = flags.contains(.shift) ? MacShortcuts.ctrl | MacShortcuts.shift : MacShortcuts.ctrl
-            if physical || expected == KeyboardMapping.androidKeyCode(for: .slash) {
+            if !attached {
+                precondition(edits.isEmpty && shortcuts.isEmpty && raw.map(\.action) == [.down, .up])
+                precondition(raw.allSatisfy { $0.keyCode == expected && $0.metaState == meta })
+            } else if expected == KeyboardMapping.androidKeyCode(for: .slash) {
                 precondition(edits.isEmpty && shortcuts.count == 1 && shortcuts[0] == (expected, meta))
             } else {
                 precondition(shortcuts.isEmpty && edits.map(\.action) == [.keyDown, .keyUp])
@@ -130,15 +137,18 @@ func checkCommandLayouts() {
         check(0x09, "v", basic: "м", expected: 50)                          // Russian
 
         edits.removeAll()
+        raw.removeAll()
+        text.removeAll()
         shortcuts.removeAll()
         sendKey(.keyDown, 0x2f, "v")
         sendKey(.keyUp, 0x2f, "v")
-        precondition(shortcuts.isEmpty)
-        if physical {
-            precondition(edits.isEmpty && raw.map(\.action) == [.down, .up])
-            precondition(raw.allSatisfy { $0.keyCode == 56 && $0.scanCode == 52 })
+        sendKey(.keyDown, 0x0c, "a")
+        sendKey(.keyUp, 0x0c, "a")
+        precondition(shortcuts.isEmpty && raw.isEmpty)
+        if attached {
+            precondition(text.isEmpty && edits.map(\.action) == [.commit, .commit] && edits.map(\.text) == ["v", "a"])
         } else {
-            precondition(raw.isEmpty && edits.map(\.action) == [.commit] && edits[0].text == "v")
+            precondition(edits.isEmpty && text == ["v", "a"])
         }
     }
 }
@@ -162,9 +172,9 @@ func sendKey(_ type: NSEvent.EventType, _ code: UInt16, _ characters: String,
 @MainActor
 func checkFieldHandoff() {
     var edits: [AvoInputEdit] = []
-    var raw: [KeyEvent] = []
+    var text: [String] = []
     view.sendEdit = { edits.append($0) }
-    view.send = { if case let .key(key) = $0 { raw.append(key) } }
+    view.send = { if case let .text(_, value) = $0 { text.append(value) } }
     func ready(_ session: String) {
         view.inputEditorChanged(AvoInputEditorState(session: session, ack: 0, start: 1, end: 1,
                                                     markStart: -1, markEnd: -1, offset: 0, text: "AB"))
@@ -176,13 +186,13 @@ func checkFieldHandoff() {
     ready("old")
     view.inputEditorChanged(.attaching(session: "new"))
     typeN()
-    // An IME may name an absolute replacement before the editor sends its selection.
     view.insertText("你", replacementRange: NSRange(location: 1, length: 1))
-    precondition(edits.isEmpty && raw.isEmpty)
+    precondition(edits.isEmpty && text == ["n", "你"])
     ready("new")
-    precondition(edits.map(\.text) == ["n", "你"] && edits.map(\.sequence) == [1, 2])
-    precondition(edits.allSatisfy { $0.session == "new" } && edits[1].basis?.text == "AnB")
+    typeN()
+    precondition(edits.map(\.text) == ["n"] && edits[0].sequence == 1 && edits[0].session == "new")
     edits.removeAll()
+    text.removeAll()
 
     view.inputEditorChanged(.attaching(session: "superseded"))
     typeN()
@@ -190,20 +200,29 @@ func checkFieldHandoff() {
     typeN()
     view.inputEditorChanged(nil)
     typeN()
-    precondition(edits.isEmpty && raw.map(\.scanCode) == [49, 49])
-    raw.removeAll()
-    view.inputEditorChanged(.attaching(session: "lost-responder"))
+    let implicit = NSRange(location: NSNotFound, length: 0)
+    view.insertText("👩🏽‍💻", replacementRange: implicit) // Character Viewer or dictation
+    precondition(edits.isEmpty && text == ["n", "n", "n", "👩🏽‍💻"])
+    text.removeAll()
+    view.setMarkedText("ni hao", selectedRange: NSRange(location: 6, length: 0), replacementRange: implicit)
+    view.inputEditorChanged(nil)
+    ready("during-preedit")
+    precondition(view.hasMarkedText() && edits.isEmpty && text.isEmpty)
+    view.insertText("你好", replacementRange: implicit)
     typeN()
-    view.releaseAll()
-    ready("lost-responder")
-    precondition(edits.isEmpty && raw.isEmpty)
+    precondition(text == ["你好"] && edits.map(\.text) == ["n"] && edits[0].session == "during-preedit")
+    precondition(edits[0].sequence == 1 && !view.hasMarkedText())
 }
 checkFieldHandoff()
 
 @MainActor
 func checkCapsLockHandoff() {
     var raw: [KeyEvent] = []
-    view.send = { if case let .key(key) = $0 { raw.append(key) } }
+    var text: [String] = []
+    view.send = {
+        if case let .key(key) = $0 { raw.append(key) }
+        if case let .text(_, value) = $0 { text.append(value) }
+    }
     view.inputEditorChanged(AvoInputEditorState(session: "caps", ack: 0, start: 0, end: 0,
                                                 markStart: -1, markEnd: -1))
     sendKey(.flagsChanged, 0x39, "", flags: .capsLock)
@@ -213,9 +232,7 @@ func checkCapsLockHandoff() {
     sendKey(.keyUp, 0, "A", flags: .capsLock)
     sendKey(.flagsChanged, 0x39, "")
     sendKey(.flagsChanged, 0x39, "", flags: .capsLock)
-    precondition(raw.map(\.scanCode) == [30, 30, 58, 58, 58, 58])
-    precondition(raw.map(\.action) == [.down, .up, .down, .up, .down, .up])
-    precondition(raw.map(\.metaState) == [0x100000, 0x100000, 0, 0, 0x100000, 0x100000])
+    precondition(raw.isEmpty && text == ["A"])
 }
 checkCapsLockHandoff()
 
@@ -250,7 +267,7 @@ func checkKeypadEnter() {
     view.inputEditorChanged(nil)
     enter(.keyDown)
     enter(.keyUp)
-    precondition(raw.map(\.action) == [.down, .up] && raw.allSatisfy { $0.keyCode == 160 && $0.scanCode == 96 })
+    precondition(raw.map(\.action) == [.down, .up] && raw.allSatisfy { $0.keyCode == 160 })
 }
 checkKeypadEnter()
 
@@ -292,16 +309,16 @@ func checkHeldKeys() {
     left(.keyUp)
     precondition(edits.count == 7 && raw.isEmpty)
 
-    let rightOption: NSEvent.ModifierFlags = [.option, .init(rawValue: 0x40)]
-    left(.keyDown, flags: rightOption)
+    let rightShift: NSEvent.ModifierFlags = [.shift, .init(rawValue: 0x04)]
+    left(.keyDown, flags: rightShift)
     focus("third")
-    left(.keyDown, repeatKey: true, flags: rightOption)
+    left(.keyDown, repeatKey: true, flags: rightShift)
     view.releaseAll()
     left(.keyDown, repeatKey: true)
     left(.keyUp)
     precondition(raw.map(\.action) == [.down, .down, .up] && raw.map(\.repeatCount) == [0, 1, 0])
-    precondition(raw.allSatisfy { $0.keyCode == 21 && $0.scanCode == 105 })
-    precondition(raw.map(\.metaState) == [0x22, 0x22, 0])
+    precondition(raw.allSatisfy { $0.keyCode == 21 })
+    precondition(raw.map(\.metaState) == [0x81, 0x81, 0])
     precondition(edits.count == 7)
 
     edits.removeAll()
@@ -387,7 +404,11 @@ func checkGameModeDuringKeyPress() {
     defer { keymap.stop(); view.keymap = nil }
     view.inputEditorChanged(nil)
     var raw: [KeyEvent] = []
-    view.send = { if case let .key(key) = $0 { raw.append(key) } }
+    var text: [String] = []
+    view.send = {
+        if case let .key(key) = $0 { raw.append(key) }
+        if case let .text(_, value) = $0 { text.append(value) }
+    }
 
     sendKey(.keyDown, 49, " ")
     sendKey(.flagsChanged, 58, "", flags: .option)
@@ -395,10 +416,9 @@ func checkGameModeDuringKeyPress() {
     sendKey(.keyDown, 49, " ", repeatKey: true, flags: .option)
     sendKey(.keyUp, 49, " ", flags: .option)
     sendKey(.flagsChanged, 58, "")
-    precondition(raw.map(\.keyCode) == [62, 57, 62, 62, 57])
-    precondition(raw.map(\.action) == [.down, .down, .down, .up, .up] && raw[2].repeatCount == 1)
+    precondition(raw.isEmpty && text == [" ", " "])
     view.releaseAll()
-    precondition(raw.count == 5)
+    precondition(raw.isEmpty)
 }
 checkGameModeDuringKeyPress()
 print("Avo Input Mac keyboard tests passed")

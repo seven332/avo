@@ -31,6 +31,7 @@ struct InputMethodRoutingTests {
         #expect(PhysicalKeyMapping.extraMacKeys[0x0a]?.scan == 86) // ISO extra key
         #expect(PhysicalKeyMapping.extraMacKeys[0x66]?.scan == 123 && PhysicalKeyMapping.extraMacKeys[0x68]?.scan == 122) // Eisu, Kana
         #expect(PhysicalKeyMapping.extraMacKeys[0x4c]?.scan == 96 && PhysicalKeyMapping.evdevCodes[66] == 28) // keypad and main Return
+        #expect(AndroidKeys.linux[160] == 96 && AndroidKeys.linux[73] == 43) // fallback keypad Return and ordinary backslash
         #expect(AndroidKeys.modifiers(in: 0x02).map(\.linux) == [56])
         #expect(AndroidKeys.modifiers(in: 0x22).map(\.linux) == [100])
         #expect(AndroidKeys.modifiers(in: 0x32).map(\.linux) == [56, 100])

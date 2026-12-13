@@ -399,7 +399,9 @@ Avo Input is the default on a fresh data disk. The Mac input method handles
 composition and candidate selection. The candidate window follows the cursor
 reported by the Android editor. Avo sends edits over ADB to Avo Input, which
 updates the focused field through its `InputConnection`.
-If the user selects another keyboard, Avo forwards physical key events to Android.
+Existing data disks keep their selected keyboard. Until Avo Input binds an
+editor, AppKit handles the Mac layout, dead keys and candidates. Avo types the
+committed text as keystrokes when possible and pastes other text.
 
 The guest focuses each display separately (`config_perDisplayFocusEnabled`),
 so typing goes to the app in the window you are typing in. With the GPU
