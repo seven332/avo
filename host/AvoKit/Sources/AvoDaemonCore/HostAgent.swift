@@ -2879,7 +2879,6 @@ actor HostAgent: DisplayResizing {
         }
         touches.removeAll()
         await releasePhysicalKeys()
-        await holdModifiers(0)
         // The daemon's one channel carries every shim's records: none drives it now.
         await drive(gamepad: GamepadState(pad: 0, connected: false))
     }
@@ -2912,6 +2911,9 @@ actor HostAgent: DisplayResizing {
             touches[event.displayID] = down
             await sendTouches(down, to: display)
         case .key(let event):
+            if event.action == .down, AndroidKeys.isPaste(keyCode: event.keyCode, metaState: event.metaState) {
+                await finishTypingBeforePaste()
+            }
             await press(event)
         case .text(let displayID, let text):
             guard !text.isEmpty, displayID == 0 || displays[displayID] != nil else { return }
@@ -2969,8 +2971,6 @@ actor HostAgent: DisplayResizing {
         return command
     }
 
-    /// Modifier keys the engine's keyboard holds down now (evdev codes).
-    private var heldModifiers: Set<UInt16> = []
     private var physicalCapsLock = false
 
     /// The virtual keyboard keeps its lock across windows and input method changes.
@@ -2981,85 +2981,72 @@ actor HostAgent: DisplayResizing {
         physicalCapsLock = enabled
     }
 
+    private func releaseKey(_ scan: UInt16, for displayID: UInt32) async {
+        // Another window may have claimed this key before the old window's up arrived.
+        guard physicalKeys[scan] == displayID else { return }
+        physicalKeys[scan] = nil
+        try? await engine.send("key \(scan) 0")
+    }
+
     private func releasePhysicalKeys(for displayID: UInt32? = nil) async {
         for (scan, owner) in physicalKeys where displayID == nil || owner == displayID {
-            // Another display may have claimed this key while the engine released the previous one.
-            guard physicalKeys[scan] == owner else { continue }
-            physicalKeys[scan] = nil
-            heldModifiers.remove(scan)
-            try? await engine.send("key \(scan) 0")
+            await releaseKey(scan, for: owner)
         }
     }
 
-    /// Presses and releases modifier keys until exactly those in `metaState` are down.
-    private func holdModifiers(_ metaState: UInt32) async {
-        let wanted = Set(AndroidKeys.modifiers(in: metaState).map(\.linux))
-        for code in heldModifiers.subtracting(wanted) { try? await engine.send("key \(code) 0") }
-        for code in wanted.subtracting(heldModifiers) { try? await engine.send("key \(code) 1") }
-        heldModifiers = wanted
+    /// Modifiers already down when this window took focus have no preceding key-down here.
+    private func holdModifiers(_ metaState: UInt32, on displayID: UInt32) async {
+        let wanted = AndroidKeys.modifiers(in: metaState).map(\.linux)
+        for scan in AndroidKeys.modifierScans where !wanted.contains(scan) {
+            if let owner = physicalKeys[scan] { await releaseKey(scan, for: owner) }
+        }
+        for scan in wanted {
+            if physicalKeys.updateValue(displayID, forKey: scan) == nil {
+                try? await engine.send("key \(scan) 1")
+            }
+        }
     }
 
-    /// The Android display for keys meant for a window whose display is not
-    /// the focused one (the engine's keyboard would type into another app).
     private func press(_ event: KeyEvent) async {
-        guard event.displayID == 0 || displays[event.displayID] != nil else { return }
-        // Back on an app's first screen closes it: notice that quickly.
-        if event.keyCode == AndroidKeys.back, event.action == .up { checkTasksSoon() }
-        if event.scanCode > 0, event.scanCode <= 0x2ff {
-            let scan = UInt16(event.scanCode)
-            let isModifier = [29, 97, 42, 54, 56, 100, 125, 126].contains(scan)
-            if event.action == .down {
-                if unfocusedTarget(event.displayID) != nil {
-                    await focusDisplay(event.displayID)
-                    if let androidID = unfocusedTarget(event.displayID) {
-                        await tapAndroidKey(event.keyCode, metaState: event.metaState, androidID: androidID)
-                        return
-                    }
-                }
-                guard event.displayID == 0 || focusedDisplay == event.displayID else { return }
-                // The Mac may have toggled Caps Lock while another window or IME had the keyboard.
-                do { try await setPhysicalCapsLock(event.metaState & 0x100000 != 0) } catch { return }
-                if scan == AndroidKeys.capsLock { return }
-                if !isModifier {
-                    await holdModifiers(event.metaState)
-                    // Modifiers already down as this window took focus have no preceding key-down here.
-                    for modifier in heldModifiers { physicalKeys[modifier] = event.displayID }
-                }
-                if let previous = physicalKeys.updateValue(event.displayID, forKey: scan), previous != event.displayID {
-                    // A new window's press can arrive before the old window releases the same key.
-                    // The virtual keyboard needs an up between the two downs.
-                    try? await engine.send("key \(scan) 0")
-                    guard physicalKeys[scan] == event.displayID else { return }
-                }
-            } else {
-                guard physicalKeys[scan] == event.displayID else { return }
-                physicalKeys[scan] = nil
-            }
-            try? await engine.send("key \(scan) \(event.action == .down ? 1 : 0)")
-            if isModifier {
-                if event.action == .down { heldModifiers.insert(scan) } else { heldModifiers.remove(scan) }
+        let id = event.displayID
+        guard id == 0 || displays[id] != nil else { return }
+        let raw = event.scanCode > 0 && event.scanCode <= 0x2ff
+        let code = raw ? UInt16(event.scanCode) : AndroidKeys.linux[event.keyCode]
+        if event.action == .up {
+            if event.keyCode == AndroidKeys.back { checkTasksSoon() }
+            // Focus can move between down and up. A display-targeted tap has no held key.
+            guard let scan = code, physicalKeys[scan] == id else { return }
+            await releaseKey(scan, for: id)
+            if !raw {
+                for modifier in AndroidKeys.modifierScans { await releaseKey(modifier, for: id) }
             }
             return
         }
-        if let androidID = unfocusedTarget(event.displayID) {
-            // `input` sends the press and release itself, modifiers first.
-            guard event.action == .down else { return }
+        if raw, unfocusedTarget(id) != nil { await focusDisplay(id) }
+        if let androidID = unfocusedTarget(id) {
             await tapAndroidKey(event.keyCode, metaState: event.metaState, androidID: androidID)
             return
         }
-        guard let code = AndroidKeys.linux[event.keyCode] else { return }
-        if code == AndroidKeys.capsLock {
-            if event.action == .down, event.repeatCount == 0 { try? await setPhysicalCapsLock(!physicalCapsLock) }
+        guard let scan = code, id == 0 || focusedDisplay == id else { return }
+        if raw {
+            // The Mac may have toggled Caps Lock while another window or IME had the keyboard.
+            do { try await setPhysicalCapsLock(event.metaState & 0x100000 != 0) } catch { return }
+        }
+        if scan == AndroidKeys.capsLock {
+            if !raw, event.repeatCount == 0 { try? await setPhysicalCapsLock(!physicalCapsLock) }
             return
         }
-        // The keyboard holds the event's modifiers around the key (Ctrl+C,
-        // Shift+arrow) and lets go of them when it is released.
-        if event.action == .down { await holdModifiers(event.metaState) }
-        try? await engine.send("key \(code) \(event.action == .down ? 1 : 0)")
-        if event.action == .up { await holdModifiers(0) }
+        if !AndroidKeys.modifierScans.contains(scan) { await holdModifiers(event.metaState, on: id) }
+        if let previous = physicalKeys.updateValue(id, forKey: scan), previous != id {
+            // The virtual keyboard needs an up between two windows' downs of the same key.
+            try? await engine.send("key \(scan) 0")
+            guard physicalKeys[scan] == id else { return }
+        }
+        try? await engine.send("key \(scan) 1")
     }
 
     func sendKeyShortcut(_ keyCode: UInt32, metaState: UInt32, display: UInt32) async {
+        if AndroidKeys.isPaste(keyCode: keyCode, metaState: metaState) { await finishTypingBeforePaste() }
         guard let androidID = displays[display]?.androidID else { return }
         await tapAndroidKey(keyCode, metaState: metaState, androidID: androidID)
         if keyCode == AndroidKeys.back { checkTasksSoon() }
@@ -3079,7 +3066,7 @@ actor HostAgent: DisplayResizing {
             return
         }
         do { try await setPhysicalCapsLock(false) } catch { return }
-        await holdModifiers(0)
+        await holdModifiers(0, on: displayID)
         for character in text {
             guard let (code, shift) = AndroidKeys.strokes(for: character) else { continue }
             if shift { try? await engine.send("key \(AndroidKeys.leftShift) 1") }
@@ -3095,10 +3082,7 @@ actor HostAgent: DisplayResizing {
     private func paste(_ text: String, on displayID: UInt32) async {
         let encoded = Data(text.utf8).base64EncodedString()
         guard encoded.count <= 96 * 1024 else { return }
-        // A restore under way finishes first: it must not land after this text.
-        clipboardRestore?.cancel()
-        await clipboardRestore?.value
-        clipboardRestore = nil
+        await cancelClipboardRestore()
         if clipboardBeforeTyping == nil {
             guard let current = try? await shell(Self.clipboardCommand("get")) else { return }
             let data = Data(base64Encoded: current.trimmed) ?? Data()
@@ -3122,13 +3106,27 @@ actor HostAgent: DisplayResizing {
         }
     }
 
+    /// A restore already under way must finish before the next clipboard operation.
+    private func cancelClipboardRestore() async {
+        clipboardRestore?.cancel()
+        await clipboardRestore?.value
+        clipboardRestore = nil
+    }
+
+    /// Cmd+V can follow a fallback commit immediately, even through a newly attached editor.
+    private func finishTypingBeforePaste() async {
+        guard clipboardRestore != nil else { return }
+        await cancelClipboardRestore()
+        await restoreClipboard()
+    }
+
     private func restoreClipboard() async {
         defer { typedClips.removeAll() }
         guard let previous = clipboardBeforeTyping else { return }
         clipboardBeforeTyping = nil
-        // An empty clipboard has no `set`: the pasted text stays.
-        guard !previous.isEmpty else { return }
-        _ = try? await shell(Self.clipboardCommand("set " + Data(previous.utf8).base64EncodedString()))
+        // Preserve the empty argument so the last candidate cannot be pasted again.
+        let encoded = previous.isEmpty ? "''" : Data(previous.utf8).base64EncodedString()
+        _ = try? await shell(Self.clipboardCommand("set " + encoded))
     }
 
     /// Installs the bundled Avo Input APK when its digest changes.
@@ -4449,6 +4447,9 @@ extension HostAgent {
     }
 
     func editText(_ edit: AvoInputEdit, display: UInt32) async {
+        if edit.action == .keyDown, AndroidKeys.isPaste(keyCode: edit.keyCode, metaState: edit.metaState) {
+            await finishTypingBeforePaste()
+        }
         guard let socket = inputMethodSocket, let binding = editorBinding,
               editorDisplayID == display, inputEditor?.session == edit.session,
               displays[display]?.androidID == binding.androidID,

@@ -121,6 +121,7 @@ private final class AndroidDisplays: Sendable {
     }
 
     private func simple(_ command: String) -> String {
+        if command == HostAgent.clipboardCommand("get") { return Data("original".utf8).base64EncodedString() + "\n" }
         if command.hasPrefix("getprop sys.boot_completed") { return "1\n" }
         if command.hasPrefix("getprop ro.build.version.sdk") { return "37\n" }
         if command.hasPrefix("getprop init.svc.bugreport") { return "stopped\n" }
@@ -297,7 +298,6 @@ private final class ModelEngineSocket: @unchecked Sendable {
         let android = AndroidDisplays()
         let session = try await start(android)
         #expect(try await session.request(Self.launch(1, 1280, 720), id: 1)?.status == .ok)
-        #expect(try await session.request(Self.launch(2, 720, 1280), id: 2)?.status == .ok)
         let (clientFD, agentFD) = try UnixSocket.pair()
         let channel = InputChannel(stream: FileDescriptorStream(fileDescriptor: clientFD))
         let serving = Task { await session.agent.serveInput(FileDescriptorStream(fileDescriptor: agentFD)) }
@@ -305,6 +305,12 @@ private final class ModelEngineSocket: @unchecked Sendable {
         func forward(_ record: InputRecord) async throws {
             try await channel.forward(Data(InputWire.encode(record)), allowedDisplays: [1], waitForKeyboard: true)
         }
+        // Shift+Left went down before focus moved. Both keys must come up on the same keyboard.
+        try await forward(.key(KeyEvent(displayID: 1, action: .down, keyCode: 21, metaState: 1)))
+        #expect(try await session.request(Self.launch(2, 720, 1280), id: 2)?.status == .ok)
+        try await forward(.key(KeyEvent(displayID: 1, action: .up, keyCode: 21)))
+        #expect(android.engineLog.withLock { $0.filter { $0.hasPrefix("key ") } }
+                == ["key 42 1", "key 105 1", "key 105 0", "key 42 0"])
         // The focus helper has not confirmed display 1. The up must not produce a second tap.
         for action: KeyAction in [.down, .up] {
             let key = KeyEvent(displayID: 1, action: action, keyCode: 21, scanCode: 105)
@@ -319,7 +325,14 @@ private final class ModelEngineSocket: @unchecked Sendable {
         #expect(commands.contains("input -d 101 text 'a'"))
         #expect(commands.contains { $0.hasSuffix(" set " + Data(candidate.utf8).base64EncodedString()) })
         #expect(commands.filter { $0 == "input -d 101 keycombination 113 50" }.count == 1)
-        #expect(!android.engineLog.withLock { $0.contains("key 105 1") })
+        #expect(android.engineLog.withLock { $0.filter { $0 == "key 105 1" }.count } == 1)
+        // An immediate Cmd+V must paste the original clipboard, even before the idle restore.
+        for action: KeyAction in [.down, .up] {
+            try await forward(.key(KeyEvent(displayID: 1, action: action, keyCode: AndroidKeys.v, metaState: AndroidKeys.metaCtrlOn)))
+        }
+        let restore = HostAgent.clipboardCommand("set " + Data("original".utf8).base64EncodedString())
+        let paste = "input -d 101 keycombination 113 50"
+        #expect(android.commands.withLock { $0.filter { $0 == restore || $0 == paste } } == [paste, restore, paste])
         await channel.close()
         await serving.value
         await session.agent.shutdown()
