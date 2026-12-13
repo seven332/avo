@@ -8,6 +8,8 @@ enum AndroidKeys {
 
     static let leftShift: UInt16 = 42
     static let capsLock: UInt16 = 58
+    static let v: UInt32 = 50
+    static let metaCtrlOn: UInt32 = 0x1000
     /// KeyEvent.KEYCODE_BACK.
     static let back: UInt32 = 4
 

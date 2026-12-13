@@ -89,7 +89,7 @@ public protocol PausableEngine: VMEngine {
     func onUse(_ wake: @escaping @Sendable () async -> Void)
 }
 
-/// Stock images use the selected Android IME. A nil editor routes physical keys to it.
+/// Stock images can bind a window to Avo Input's active Android editor.
 public protocol AvoInputEngine: VMEngine {
     var inputEditorUpdates: AsyncStream<(UInt32, AvoInputEditorState?)> { get }
     func editText(_ edit: AvoInputEdit, display: UInt32) async

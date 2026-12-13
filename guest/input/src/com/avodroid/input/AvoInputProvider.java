@@ -17,7 +17,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 
 /** The authenticated ADB connection opens one bidirectional socket for the lifetime of the keyboard bridge. */
 public final class AvoInputProvider extends ContentProvider {
@@ -35,8 +35,9 @@ public final class AvoInputProvider extends ContentProvider {
         if (!"connect".equals(method)) throw new IllegalArgumentException("unknown command");
         if (listener == null) {
             try {
-                listener = new LocalServerSocket(address);
-                new Thread(this::accept, "Avo Input connections").start();
+                LocalServerSocket server = new LocalServerSocket(address);
+                listener = server;
+                new Thread(() -> accept(server), "Avo Input connections").start();
             } catch (IOException e) { throw new IllegalStateException(e); }
         }
         Bundle reply = new Bundle();
@@ -44,11 +45,13 @@ public final class AvoInputProvider extends ContentProvider {
         return reply;
     }
 
-    private void accept() {
+    private void accept(LocalServerSocket server) {
         try {
             while (true) {
-                LocalSocket socket = listener.accept();
-                int uid = socket.getPeerCredentials().getUid();
+                LocalSocket socket = server.accept();
+                int uid;
+                try { uid = socket.getPeerCredentials().getUid(); }
+                catch (IOException e) { socket.close(); continue; }
                 if (uid != Process.SHELL_UID && uid != Process.ROOT_UID) { socket.close(); continue; }
                 Peer next = new Peer(socket);
                 main.post(() -> {
@@ -61,16 +64,22 @@ public final class AvoInputProvider extends ContentProvider {
                     AvoInputService.connected();
                 });
             }
-        } catch (IOException ignored) {}
+        } catch (IOException ignored) {
+        } finally {
+            synchronized (this) {
+                try { server.close(); } catch (IOException ignored) {}
+                if (listener == server) listener = null;
+            }
+        }
     }
 
     static void publish(JSONObject state) {
-        if (peer != null) peer.publish(state.toString());
+        if (peer != null) peer.publish(state);
     }
 
     private static final class Peer {
         final LocalSocket socket;
-        final ArrayBlockingQueue<String> outgoing = new ArrayBlockingQueue<>(8);
+        final LinkedBlockingQueue<JSONObject> outgoing = new LinkedBlockingQueue<>();
         final Thread writer;
         volatile boolean closed;
 
@@ -84,9 +93,14 @@ public final class AvoInputProvider extends ContentProvider {
             new Thread(this::read, "Avo Input edits").start();
         }
 
-        void publish(String state) {
-            // A slow or disconnected host must never block Android's input-method thread.
-            if (!outgoing.offer(state)) close();
+        void publish(JSONObject message) {
+            // Focus supersedes the previous session. Each full snapshot includes its cursor
+            // and cumulative receipt. A cursor alone must never displace that receipt.
+            String kind = message.optString("kind");
+            if ("focus".equals(kind)) outgoing.clear();
+            else outgoing.removeIf(old -> kind.equals(old.optString("kind"))
+                    || ("state".equals(kind) && "cursor".equals(old.optString("kind"))));
+            outgoing.add(message);
         }
 
         void read() {
@@ -109,7 +123,7 @@ public final class AvoInputProvider extends ContentProvider {
             try {
                 DataOutputStream out = new DataOutputStream(socket.getOutputStream());
                 while (!closed) {
-                    byte[] bytes = outgoing.take().getBytes(StandardCharsets.UTF_8);
+                    byte[] bytes = outgoing.take().toString().getBytes(StandardCharsets.UTF_8);
                     out.writeInt(bytes.length);
                     out.write(bytes);
                     out.flush();

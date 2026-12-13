@@ -1947,7 +1947,7 @@ public actor DaemonCore {
         guard !owned.isEmpty else { return }
         if clipboardShared, Self.isPaste(record) { await refreshClipboardForPaste() }
         do {
-            try await vm.inputChannel().forward(record, allowedDisplays: owned)
+            try await vm.inputChannel().forward(record, allowedDisplays: owned, waitForKeyboard: deps.engine is any AvoInputEngine)
         } catch {
             logger.debug("dropped input: \(String(describing: error), privacy: .public)")
         }
@@ -2266,7 +2266,7 @@ public actor DaemonCore {
     }
 
     private static func isPaste(keyCode: UInt32?, metaState: UInt32?) -> Bool {
-        keyCode == 50 && (metaState ?? 0) & 0x1000 != 0
+        keyCode == AndroidKeys.v && (metaState ?? 0) & AndroidKeys.metaCtrlOn != 0
     }
 
     /// A copy made since the last clipboard poll must arrive before the paste.

@@ -19,6 +19,7 @@ public enum PhysicalKeyMapping {
         // KEYCODE_F1..F12 = 131..142.
         let functions: [UInt16] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88]
         for (i, code) in functions.enumerated() { map[UInt32(131 + i)] = code }
+        for key in extraMacKeys.values where map[key.code] == nil { map[key.code] = key.scan }
         return map
     }()
 

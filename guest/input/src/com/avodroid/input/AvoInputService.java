@@ -118,7 +118,7 @@ public final class AvoInputService extends InputMethodService {
         if (active != null) {
             active.attached = false;
             InputConnection connection = active.getCurrentInputConnection();
-            if (connection != null) connection.finishComposingText();
+            if (connection != null && active.markSequence != 0) connection.finishComposingText();
             active.clearMark();
             active.editWaitingForMark = null;
         }
@@ -161,6 +161,13 @@ public final class AvoInputService extends InputMethodService {
             return;
         }
         long sequence = edit.optLong("sequence", -1);
+        if ("probe".equals(action)) {
+            if (ime.attached && ((sequence == ime.ack && (ime.editPending || ime.checkingMarkEnd))
+                    || (ime.editWaitingForMark != null && sequence == ime.editWaitingForMark.optLong("sequence")))) {
+                AvoInputProvider.publish(object("kind", "busy", "session", ime.session, "sequence", sequence));
+            }
+            return;
+        }
         if (!ime.attached || sequence != ime.ack + 1) return;
         if (ime.checkingMarkEnd) {
             // The Mac sends one edit per receipt. Keep it behind the outstanding editor read.
@@ -872,7 +879,7 @@ public final class AvoInputService extends InputMethodService {
             publishState(state(false));
             return;
         }
-        // The first snapshot releases the Mac's queued input. Later edits can be acknowledged
+        // The first snapshot enables direct editing on the Mac. Later edits can be acknowledged
         // while context refreshes unless the composition is still being checked.
         if (!checkingMarkEnd && sentInitialState) publishState(state(true));
         int side = Math.min(512, (MAX_CONTEXT_LENGTH - selected) / 2);

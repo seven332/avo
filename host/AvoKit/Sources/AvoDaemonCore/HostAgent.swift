@@ -111,6 +111,7 @@ actor HostAgent: DisplayResizing {
     private var bluetoothBridge: MacBluetoothBridge?
     private var bluetoothWatch: Task<Void, Never>?
     private var touchTargets: [Int: String] = [:]
+    private var localKeyboardDisplays: Set<String> = []
     private var control: FileDescriptorStream?
     private var sdk: UInt32 = 0
     private var build = ""
@@ -150,10 +151,12 @@ actor HostAgent: DisplayResizing {
     private var clipboardWatch: Task<Void, Never>?
     /// The last text the Mac put on Android's clipboard (not echoed back).
     private var clipboardFromHost: String?
+    private var typedClips: Set<String> = []
+    private var clipboardBeforeTyping: String?
+    private var clipboardRestore: Task<Void, Never>?
     private static let bundledKeyboardPackage = "\(AvoIdentifiers.prefix).input"
     private var inputMethodWatch: Task<Void, Never>?
     private var inputFocusTask: Task<Void, Never>?
-    private var inputAttachTimeout: Task<Void, Never>?
     private var inputMethodSocket: ADBStream?
     private var editorBinding: (session: String, androidID: Int, hostDisplayID: UInt32)?
     private var inputEditor: AvoInputEditorState?
@@ -161,6 +164,7 @@ actor HostAgent: DisplayResizing {
     private var inputEditorSink: (@Sendable (UInt32, AvoInputEditorState?) -> Void)?
     private var editSequence = 0
     private var editAckWaiters: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var pendingEditProbes: Set<Int> = []
     private var physicalKeys: [UInt16: UInt32] = [:]
     /// Notifications passed to the Mac: key → when it was posted.
     private var shownNotifications: [String: Int64] = [:]
@@ -1237,6 +1241,7 @@ actor HostAgent: DisplayResizing {
             case .setClipboard(let request)?:
                 // Remembered so the watcher does not hand it back to the Mac.
                 clipboardFromHost = request.text
+                if clipboardBeforeTyping != nil { clipboardBeforeTyping = request.text }
                 let encoded = Data(request.text.utf8).base64EncodedString()
                 if encoded.count <= 96 * 1024 {
                     _ = try await shell(Self.clipboardCommand("set " + encoded))
@@ -1717,6 +1722,8 @@ actor HostAgent: DisplayResizing {
                     buffer.removeSubrange(buffer.startIndex...newline)
                     guard line.hasPrefix("clip "), let data = Data(base64Encoded: String(line.dropFirst(5))) else { continue }
                     let text = String(decoding: data, as: UTF8.self)
+                    guard !typedClips.contains(text) else { continue }
+                    if clipboardBeforeTyping != nil { clipboardBeforeTyping = text }
                     guard text != clipboardFromHost else { continue }
                     var changed = Avo_V1_ClipboardChanged()
                     changed.text = text
@@ -2268,8 +2275,12 @@ actor HostAgent: DisplayResizing {
                 let uniqueID = "local:\(id)"
                 let displays = try await shell("cmd display get-displays")
                 if let androidID = Self.logicalDisplayID(uniqueID: uniqueID, in: displays) {
-                    if await pushMacHelper(), (try? await adbShell(MacState.displayIMECommand(androidID)))?.succeeded != true {
-                        logger.notice("Android could not set the keyboard policy for display \(androidID)")
+                    if !localKeyboardDisplays.contains(uniqueID), await pushMacHelper() {
+                        if (try? await adbShell(MacState.displayIMECommand(androidID)))?.succeeded == true {
+                            localKeyboardDisplays.insert(uniqueID)
+                        } else {
+                            logger.notice("Android could not set the keyboard policy for display \(androidID)")
+                        }
                     }
                     return (androidID, uniqueID)
                 }
@@ -2852,7 +2863,11 @@ actor HostAgent: DisplayResizing {
                     decoder.append(buffer.dropFirst(8))
                 }
                 while let record = try decoder.next() {
-                    await inject(record)
+                    if case .ping = record {
+                        try await stream.write(Data(InputWire.encode(record)))
+                    } else {
+                        await inject(record)
+                    }
                 }
             }
         } catch {
@@ -2899,16 +2914,11 @@ actor HostAgent: DisplayResizing {
         case .key(let event):
             await press(event)
         case .text(let displayID, let text):
-            guard !text.isEmpty else { return }
-            if let editor = inputEditor, let id = editorDisplayID, id == displayID || (displayID == 0 && focusedDisplay == id) {
-                var buffer = InputMethodTextBuffer()
-                buffer.update(editor)
-                if var edit = buffer.edit(.commit, text: text) {
-                    edit.sequence = editSequence + 1
-                    await editText(edit, display: id)
-                }
-            } else if AndroidKeys.canTypeAsKeys(text) {
+            guard !text.isEmpty, displayID == 0 || displays[displayID] != nil else { return }
+            if AndroidKeys.canTypeAsKeys(text) {
                 await type(text, on: displayID)
+            } else {
+                await paste(text, on: displayID)
             }
         case .gamepad(let state):
             await drive(gamepad: state)
@@ -2992,14 +3002,21 @@ actor HostAgent: DisplayResizing {
     /// The Android display for keys meant for a window whose display is not
     /// the focused one (the engine's keyboard would type into another app).
     private func press(_ event: KeyEvent) async {
+        guard event.displayID == 0 || displays[event.displayID] != nil else { return }
         // Back on an app's first screen closes it: notice that quickly.
         if event.keyCode == AndroidKeys.back, event.action == .up { checkTasksSoon() }
         if event.scanCode > 0, event.scanCode <= 0x2ff {
             let scan = UInt16(event.scanCode)
             let isModifier = [29, 97, 42, 54, 56, 100, 125, 126].contains(scan)
             if event.action == .down {
-                if unfocusedTarget(event.displayID) != nil { await focusDisplay(event.displayID) }
-                guard event.displayID == 0 || displays[event.displayID] != nil && focusedDisplay == event.displayID else { return }
+                if unfocusedTarget(event.displayID) != nil {
+                    await focusDisplay(event.displayID)
+                    if let androidID = unfocusedTarget(event.displayID) {
+                        await tapAndroidKey(event.keyCode, metaState: event.metaState, androidID: androidID)
+                        return
+                    }
+                }
+                guard event.displayID == 0 || focusedDisplay == event.displayID else { return }
                 // The Mac may have toggled Caps Lock while another window or IME had the keyboard.
                 do { try await setPhysicalCapsLock(event.metaState & 0x100000 != 0) } catch { return }
                 if scan == AndroidKeys.capsLock { return }
@@ -3049,7 +3066,7 @@ actor HostAgent: DisplayResizing {
     }
 
     private func tapAndroidKey(_ keyCode: UInt32, metaState: UInt32, androidID: Int) async {
-        let modifiers = AndroidKeys.modifiers(in: metaState).map(\.android)
+        let modifiers = AndroidKeys.modifiers(in: metaState).map(\.android).filter { $0 != keyCode }
         let command = modifiers.isEmpty ? "keyevent \(keyCode)"
             : "keycombination " + (modifiers + [keyCode]).map(String.init).joined(separator: " ")
         _ = try? await shell("input -d \(androidID) " + command)
@@ -3070,6 +3087,48 @@ actor HostAgent: DisplayResizing {
             try? await engine.send("key \(code) 0")
             if shift { try? await engine.send("key \(AndroidKeys.leftShift) 0") }
         }
+    }
+
+    /// A text commit containing characters a keyboard cannot type goes on
+    /// Android's clipboard and is pasted with Ctrl+V, as ⌘V pastes.
+    /// What the clipboard held comes back once the typing stops.
+    private func paste(_ text: String, on displayID: UInt32) async {
+        let encoded = Data(text.utf8).base64EncodedString()
+        guard encoded.count <= 96 * 1024 else { return }
+        // A restore under way finishes first: it must not land after this text.
+        clipboardRestore?.cancel()
+        await clipboardRestore?.value
+        clipboardRestore = nil
+        if clipboardBeforeTyping == nil {
+            guard let current = try? await shell(Self.clipboardCommand("get")) else { return }
+            let data = Data(base64Encoded: current.trimmed) ?? Data()
+            clipboardBeforeTyping = String(decoding: data, as: UTF8.self)
+        }
+        typedClips.insert(text)
+        if (try? await adbShell(Self.clipboardCommand("set " + encoded)))?.succeeded == true {
+            if let androidID = displays[displayID]?.androidID {
+                await tapAndroidKey(AndroidKeys.v, metaState: AndroidKeys.metaCtrlOn, androidID: androidID)
+            } else if displayID == 0 {
+                await press(KeyEvent(displayID: 0, action: .down, keyCode: AndroidKeys.v, metaState: AndroidKeys.metaCtrlOn))
+                await press(KeyEvent(displayID: 0, action: .up, keyCode: AndroidKeys.v, metaState: AndroidKeys.metaCtrlOn))
+            }
+        }
+        clipboardRestore = Task { [weak self] in
+            // Long enough for the app to read the clipboard; more text in the
+            // meantime (the next word) starts the wait again.
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            await self?.restoreClipboard()
+        }
+    }
+
+    private func restoreClipboard() async {
+        defer { typedClips.removeAll() }
+        guard let previous = clipboardBeforeTyping else { return }
+        clipboardBeforeTyping = nil
+        // An empty clipboard has no `set`: the pasted text stays.
+        guard !previous.isEmpty else { return }
+        _ = try? await shell(Self.clipboardCommand("set " + Data(previous.utf8).base64EncodedString()))
     }
 
     /// Installs the bundled Avo Input APK when its digest changes.
@@ -4264,20 +4323,15 @@ extension HostAgent {
         }
     }
 
-    private func clearEditorSession(attaching session: String? = nil) {
+    private func clearEditorSession() {
         inputFocusTask?.cancel()
         inputFocusTask = nil
         editorBinding = nil
         editSequence = 0
         for waiter in editAckWaiters.values { waiter.resume() }
         editAckWaiters.removeAll()
-        if let session, let id = focusedDisplay ?? editorDisplayID, displays[id] != nil {
-            // This window may already be receiving keystrokes. Only the verified owner gets
-            // a live editor and can replay them. A different owner cancels this notice.
-            publishInputEditor(.attaching(session: session), to: id)
-        } else {
-            publishInputEditor(nil, to: nil)
-        }
+        pendingEditProbes.removeAll()
+        publishInputEditor(nil, to: nil)
     }
 
     private func publishInputEditor(_ editor: AvoInputEditorState?, to id: UInt32?) {
@@ -4285,24 +4339,12 @@ extension HostAgent {
         editorDisplayID = id
         inputEditor = editor
         if let id { inputEditorSink?(id, editor) }
-        inputAttachTimeout?.cancel()
-        inputAttachTimeout = nil
-        if let editor, editor.awaitingAttachment == true, let id {
-            inputAttachTimeout = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                await self?.expireEditorAttachment(session: editor.session, display: id)
-            }
-        }
-    }
-
-    private func expireEditorAttachment(session: String, display: UInt32) {
-        guard editorDisplayID == display, inputEditor?.session == session, inputEditor?.awaitingAttachment == true else { return }
-        publishInputEditor(nil, to: nil)
     }
 
     private struct EditorMessage: Decodable {
         let kind: String
         let session: String?
+        let sequence: Int?
         let pid: Int?
         let package: String?
         let generation: Int?
@@ -4323,17 +4365,21 @@ extension HostAgent {
                     let message = try JSONDecoder().decode(EditorMessage.self, from: data)
                     switch message.kind {
                     case "focus":
-                        clearEditorSession(attaching: message.session)
+                        clearEditorSession()
                         if let session = message.session {
                             inputFocusTask = Task { [weak self] in
                                 await self?.attachEditorSession(session: session, focus: message, socket: socket)
                             }
                         }
+                    case "busy":
+                        if let sequence = message.sequence, message.session == editorBinding?.session {
+                            pendingEditProbes.remove(sequence)
+                        }
                     case "state", "cursor":
                         guard let binding = editorBinding, message.session == binding.session else { continue }
                         guard displays[binding.hostDisplayID]?.androidID == binding.androidID else { clearEditorSession(); continue }
                         if message.kind == "cursor" {
-                            guard var editor = inputEditor, editor.session == binding.session, editor.awaitingAttachment != true,
+                            guard var editor = inputEditor, editor.session == binding.session,
                                   editor.generation == message.generation, editor.cursorAnchor != message.cursorAnchor else { continue }
                             editor.cursorAnchor = message.cursorAnchor
                             publishInputEditor(editor, to: binding.hostDisplayID)
@@ -4341,6 +4387,7 @@ extension HostAgent {
                         }
                         let editor = try JSONDecoder().decode(AvoInputEditorState.self, from: data)
                         for sequence in Array(editAckWaiters.keys) where sequence <= editor.ack {
+                            pendingEditProbes.remove(sequence)
                             editAckWaiters.removeValue(forKey: sequence)?.resume()
                         }
                         publishInputEditor(editor, to: binding.hostDisplayID)
@@ -4383,7 +4430,6 @@ extension HostAgent {
             if let dump, let androidID = Self.inputMethodClientDisplayID(dump, pid: focus.pid, package: focus.package) {
                 guard let hostDisplayID = displays.values.first(where: { $0.androidID == androidID })?.id else { clearEditorSession(); return }
                 editorBinding = (session, androidID, hostDisplayID)
-                if editorDisplayID != hostDisplayID { publishInputEditor(.attaching(session: session), to: hostDisplayID) }
                 do { try await writeEditorMessage(["action": "attach", "session": session], to: socket) }
                 catch { await socket.close() }
                 return
@@ -4404,7 +4450,7 @@ extension HostAgent {
 
     func editText(_ edit: AvoInputEdit, display: UInt32) async {
         guard let socket = inputMethodSocket, let binding = editorBinding,
-              editorDisplayID == display, inputEditor?.awaitingAttachment != true,
+              editorDisplayID == display, inputEditor?.session == edit.session,
               displays[display]?.androidID == binding.androidID,
               binding.session == edit.session, edit.sequence == editSequence + 1 else { return }
         editSequence = edit.sequence
@@ -4413,17 +4459,31 @@ extension HostAgent {
         guard editorBinding?.session == edit.session, (inputEditor?.ack ?? 0) < edit.sequence else { return }
         // Keep subsequent physical shortcuts behind the IME's batch, including an immediate Cmd+V.
         let timeout = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled else { return }
-            await self?.expireUnacknowledgedEdit(edit)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                await self?.checkPendingEdit(edit, socket: socket)
+            }
         }
         await withCheckedContinuation { editAckWaiters[edit.sequence] = $0 }
         timeout.cancel()
     }
 
-    private func expireUnacknowledgedEdit(_ edit: AvoInputEdit) async {
-        guard editorBinding?.session == edit.session, editAckWaiters[edit.sequence] != nil else { return }
+    private func checkPendingEdit(_ edit: AvoInputEdit, socket: ADBStream) async {
+        guard !Task.isCancelled, inputMethodSocket === socket, editorBinding?.session == edit.session,
+              editAckWaiters[edit.sequence] != nil else { return }
+        // Several Android editor reads can outlast one interval. Ask the IME thread
+        // whether this edit is still in flight before retiring an unresponsive session.
+        if pendingEditProbes.insert(edit.sequence).inserted {
+            struct Probe: Encodable {
+                let action = "probe"
+                let session: String
+                let sequence: Int
+            }
+            do { try await writeEditorMessage(Probe(session: edit.session, sequence: edit.sequence), to: socket); return }
+            catch {}
+        }
+        guard inputMethodSocket === socket, editorBinding?.session == edit.session else { return }
         clearEditorSession()
-        await inputMethodSocket?.close()
+        await socket.close()
     }
 }
